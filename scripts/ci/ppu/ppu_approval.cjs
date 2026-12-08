@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
+const {execFileSync} = require("node:child_process");
 const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
@@ -128,7 +129,11 @@ function hasLabel(labels, name) {
   return Array.isArray(labels) && labels.some(item => item.name === name);
 }
 
-async function resolvePrScope({github, context}) {
+function runGit(...args) {
+  return execFileSync("git", args, {encoding: "utf8", maxBuffer: 64 * 1024 * 1024});
+}
+
+async function requiresPpu({github, context}, git = runGit) {
   const current = await currentPullRequest(github, context);
   if (!current.pr) throw new Error(`Cannot determine PPU scope: ${current.reason}`);
   const {pr, targetBranch} = current;
@@ -146,7 +151,32 @@ async function resolvePrScope({github, context}) {
   }
   if (!isSha(baseSha)) throw new Error("Missing or invalid PPU base SHA");
   if (!Array.isArray(pr.labels)) throw new Error("Missing PR labels");
-  return {baseSha, requested: hasLabel(pr.labels, "run-ci-ppu")};
+  if (hasLabel(pr.labels, "run-ci-ppu")) return true;
+
+  const head = pr.head.sha;
+  git("fetch", "--unshallow", "--no-tags", "--filter=blob:none", "origin", baseSha, head);
+  return !isDocumentationOnly(git, baseSha, head);
+}
+
+function isDocumentationOnly(git, base, head) {
+  // Treat renames as deletion + addition so both paths must qualify.
+  const mergeBase = git("merge-base", base, head).trim();
+  const diff = (...flags) => git("diff", "--no-renames", "--ignore-submodules=none",
+    "--no-ext-diff", "--no-textconv", ...flags, mergeBase, head, "--");
+  const fields = diff("--raw", "-z").split("\0");
+  if (fields.pop() !== "" || !fields.length || fields.length % 2) return false;
+
+  // Each record is a header followed by a path. Mode 000000 means absent.
+  const allowedMode = mode => mode === "000000" || mode === "100644";
+  for (let i = 0; i < fields.length; i += 2) {
+    const [before, after] = fields[i].slice(1).split(" ");
+    if (!allowedMode(before) || !allowedMode(after)) return false;
+    if (!/\.(md|mdx|rst)$/i.test(fields[i + 1])) return false;
+  }
+
+  // Only download blobs for candidate docs. Git marks binary files with a dash.
+  const stats = diff("--numstat");
+  return stats.length > 0 && !/^-\t/m.test(stats);
 }
 
 async function approvedPullRequest(github, context, label, ref) {
@@ -305,6 +335,6 @@ async function ppuApproved(args) {
 
 ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
-ppuApproved.resolvePrScope = resolvePrScope;
+ppuApproved.requiresPpu = requiresPpu;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;

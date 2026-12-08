@@ -170,77 +170,53 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         self.assertIn("format('ignored-event-{0}', github.run_id)", group)
 
-    def test_exempt_pr_runs_the_named_finish_without_approval_or_checkout(self):
+    def test_ppu_gate_and_finish(self):
         jobs = self.workflows["pr"]["jobs"]
-        scope = jobs["framework-scope"]
-        gate = jobs["pr-gate"]
+        scope, gate = jobs["framework-scope"], jobs["pr-gate"]
         finish = jobs["pr-test-ppu-finish"]
-
-        self.assertGreaterEqual(int(scope["timeout-minutes"]), 10)
         self.assertEqual(
-            scope["steps"][-1]["env"]["BASE_SHA"],
-            "${{ steps.target.outputs.base-sha }}",
-        )
-        self.assertEqual(
-            scope["steps"][-1]["env"]["REQUESTED"],
-            "${{ steps.target.outputs.requested }}",
-        )
-        self.assertEqual(
-            scope["outputs"]["required"], "${{ steps.scope.outputs.required }}"
+            scope["outputs"]["required"], "${{ steps.scope.outputs.result }}"
         )
         self.assertEqual(gate["needs"], "framework-scope")
-        required = "needs.framework-scope.outputs.required == 'true'"
-        self.assertEqual(gate["if"], required)
+        self.assertEqual(gate["if"], "needs.framework-scope.outputs.required == 'true'")
         self.assertEqual(
             finish["if"], "always() && needs.framework-scope.result != 'skipped'"
         )
-        self.assertEqual(
-            " ".join(finish["name"].split()),
-            "${{ needs.framework-scope.result == 'skipped' && 'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}",
+        self.assertIn(
+            "'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish'", finish["name"]
         )
         validate, checkout, verify = finish["steps"]
         self.assertNotIn("if", validate)
-        self.assertEqual(checkout["if"], required)
-        self.assertEqual(verify["if"], required)
+        self.assertEqual(checkout["if"], gate["if"])
+        self.assertEqual(verify["if"], gate["if"])
         self.assertIn("ppu_pr_result.cjs", verify["with"]["script"])
 
     def test_finish_requires_a_valid_scope_decision(self):
-        finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]
-        validate = finish["steps"][0]
+        validate = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][0]
         self.assertEqual(
-            validate["env"]["SCOPE_RESULT"], "${{ needs.framework-scope.result }}"
+            validate["env"]["DECISION"],
+            "${{ needs.framework-scope.result }}/${{ needs.framework-scope.outputs.required }}",
         )
-        self.assertEqual(
-            validate["env"]["PPU_REQUIRED"],
-            "${{ needs.framework-scope.outputs.required }}",
-        )
-        for result in ("success", "failure", "cancelled", ""):
-            for required in ("true", "false", "", "unknown"):
-                with (
-                    self.subTest(result=result, required=required),
-                    tempfile.TemporaryDirectory() as tmp,
-                ):
-                    summary = Path(tmp) / "summary"
-                    proc = subprocess.run(
-                        ["bash", "-eo", "pipefail", "-c", validate["run"]],
-                        env=dict(
-                            os.environ,
-                            SCOPE_RESULT=result,
-                            PPU_REQUIRED=required,
-                            GITHUB_STEP_SUMMARY=str(summary),
-                        ),
-                        capture_output=True,
-                        text=True,
-                    )
-                    valid = result == "success" and required in ("true", "false")
-                    self.assertEqual(proc.returncode == 0, valid, proc)
-                    exempt = valid and required == "false"
-                    self.assertEqual(summary.exists(), exempt)
-                    if exempt:
-                        self.assertIn(
-                            "Only allowlisted documentation changed",
-                            summary.read_text(),
-                        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            for decision in (
+                "success/true",
+                "success/false",
+                "success/",
+                "success/unknown",
+                "failure/false",
+                "cancelled/true",
+            ):
+                summary.write_text("")
+                env = dict(
+                    os.environ, DECISION=decision, GITHUB_STEP_SUMMARY=str(summary)
+                )
+                proc = subprocess.run(
+                    ["bash", "-ec", validate["run"]], env=env, capture_output=True
+                )
+                valid = decision in ("success/true", "success/false")
+                self.assertEqual(proc.returncode == 0, valid, decision)
+                self.assertEqual(bool(summary.read_text()), decision == "success/false")
 
     def test_missing_value_is_detected_on_its_own_event(self):
         for name, event, prop, required in (
@@ -270,134 +246,6 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             yaml.load(compact + "  pull_request_target: {}\n", Loader=WorkflowLoader)
-
-
-class TestDocumentationScope(unittest.TestCase):
-    """Run the dispatcher's classifier on actual Git diffs."""
-
-    @classmethod
-    def setUpClass(cls):
-        path = ROOT / ".github/workflows/pr-test-ppu.yml"
-        jobs = yaml.load(path.read_text(), Loader=WorkflowLoader)["jobs"]
-        script = jobs["framework-scope"]["steps"][-1]["run"]
-        cls.classify = script[script.index("MERGE_BASE=") :]
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.repo = self.root / "repo"
-        self.repo.mkdir()
-        self.git("init", "-q")
-        self.git("config", "user.name", "Scope Test")
-        self.git("config", "user.email", "scope@example.com")
-        self.git("config", "core.filemode", "true")
-        self.git("commit", "-qm", "empty base", "--allow-empty")
-
-    def git(self, *args):
-        subprocess.run(["git", *args], cwd=self.repo, check=True)
-
-    def commit(self, files):
-        for name, content in files.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if content is None:
-                path.unlink()
-            else:
-                path.write_bytes(content)
-        self.git("add", "-A")
-        self.git("commit", "-qm", "fixture", "--allow-empty")
-
-    def check_scope(self, expected, requested="false", base="HEAD^"):
-        output = self.root / "output"
-        output.write_text("")
-        proc = subprocess.run(
-            ["bash", "-eo", "pipefail", "-c", self.classify],
-            cwd=self.repo,
-            env=dict(
-                os.environ,
-                BASE_SHA=base,
-                HEAD_SHA="HEAD",
-                REQUESTED=requested,
-                RUNNER_TEMP=str(self.root),
-                GITHUB_OUTPUT=str(output),
-            ),
-            capture_output=True,
-            text=True,
-        )
-        if expected is None:
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(output.read_text(), "")
-        else:
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(output.read_text(), f"required={expected}\n")
-
-    def test_only_text_documentation_can_skip(self):
-        self.commit(
-            {
-                "README.MD": b"intro",
-                "docs/user guide.MdX": b"guide",
-                "test/registered/notes\nwith newline.RST": b"notes",
-            }
-        )
-        self.check_scope("false")
-        self.check_scope("true", requested="true")
-        self.check_scope(None, requested="")
-        self.check_scope(None, requested="invalid")
-        self.check_scope(None, base="missing-base")
-        self.commit({"README.MD": b"updated"})
-        self.check_scope("false")
-        self.commit({"README.MD": None})
-        self.check_scope("false")
-        self.check_scope("true", base="HEAD")  # Empty diff.
-
-    def test_any_other_path_requires_ppu(self):
-        for path in (
-            ".github/workflows/lint.yml",
-            ".github/workflows/pr-title.yml",
-            "scripts/ci/utils/unrelated_ci.py",
-            "test/manual/helper.py",
-            "test/registered/unit/fixture.json",
-            "test/ppu/policy/model.yaml",
-            "python/sglang/srt/managers/scheduler.py",
-            "benchmark/bench_serving.py",
-            "docs/image.png",
-            "docs/guide.md.py",
-            "docs/notes.txt",
-            "CMakeLists.txt",
-            "requirements.txt",
-            "new-directory/unknown",
-        ):
-            with self.subTest(path=path):
-                self.commit({path: b"content"})
-                self.check_scope("true")
-        self.commit({"README.md": b"intro", "tools/new.sh": b"script"})
-        self.check_scope("true")
-
-    def test_both_sides_of_renames_and_deletions_count(self):
-        self.commit({"guide.md": b"content"})
-        self.commit({"guide.md": None, "guide.rst": b"content"})
-        self.check_scope("false")
-        self.commit({"guide.rst": None, "tool.py": b"content"})
-        self.check_scope("true")
-        self.commit({"tool.py": None, "guide.md": b"content"})
-        self.check_scope("true")
-        self.commit({"tool.py": b"code"})
-        self.commit({"tool.py": None})
-        self.check_scope("true")
-
-    def test_document_suffix_cannot_exempt_binary_or_special_files(self):
-        self.commit({"image.md": b"binary\0data"})
-        self.check_scope("true")
-        self.commit({"image.md": None})
-        self.check_scope("true")
-        (self.repo / "link.md").symlink_to("target")
-        self.commit({})
-        self.check_scope("true")
-        self.commit({"script.md": b"#!/bin/sh\n"})
-        (self.repo / "script.md").chmod(0o755)
-        self.commit({})
-        self.check_scope("true")
 
 
 if __name__ == "__main__":

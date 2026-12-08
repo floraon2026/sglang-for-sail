@@ -94,7 +94,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      required: ${{ steps.scope.outputs.required }}
+      required: ${{ steps.scope.outputs.result }}
     steps:
       - name: Checkout the trusted workflow revision
         uses: actions/checkout@v4
@@ -103,59 +103,14 @@ jobs:
           ref: ${{ job.workflow_sha }}
           sparse-checkout: scripts/ci/ppu
           persist-credentials: false
-      - name: Resolve the release base and check for an explicit PPU request
-        id: target
+      - name: Check whether the PR requires PPU
+        id: scope
         uses: actions/github-script@v8
         with:
           retries: 3
           script: |
             const approval = require('./scripts/ci/ppu/ppu_approval.cjs');
-            const {baseSha, requested} = await approval.resolvePrScope({github, context});
-            core.setOutput('base-sha', baseSha);
-            core.setOutput('requested', requested);
-      - name: Check whether the PR changes only documentation
-        id: scope
-        env:
-          BASE_SHA: ${{ steps.target.outputs.base-sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          REQUESTED: ${{ steps.target.outputs.requested }}
-        run: |
-          # Compare the revisions for this run, including removed and renamed paths.
-          git fetch --unshallow --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
-          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          case "$REQUESTED" in
-            true|false) ;;
-            *) echo '::error::Missing or invalid PPU request flag.'; exit 1 ;;
-          esac
-
-          # Default to testing. With rename detection off, both paths must qualify.
-          required=true
-          diff_args=(--no-renames --ignore-submodules=none --no-ext-diff --no-textconv "$MERGE_BASE" "$HEAD_SHA" --)
-          changes="$RUNNER_TEMP/ppu-changes"
-          git diff --raw -z "${diff_args[@]}" > "$changes"
-          if [[ "$REQUESTED" == false && -s "$changes" ]]; then
-            docs_only=true
-            shopt -s nocasematch
-            while IFS= read -r -d '' entry; do
-              IFS= read -r -d '' path || exit 1
-              # Only additions, edits and deletions of regular, non-executable files.
-              case "$entry" in
-                ':000000 100644 '*|':100644 100644 '*|':100644 000000 '*) ;;
-                *) docs_only=false; break ;;
-              esac
-              case "$path" in
-                *.md|*.mdx|*.rst) ;;
-                *) docs_only=false; break ;;
-              esac
-            done < "$changes"
-
-            # Fetch blob contents only for candidate docs. Git reports "-" for binary files.
-            if [[ "$docs_only" == true ]]; then
-              required=$(git diff --numstat "${diff_args[@]}" |
-                awk '$1 == "-" { binary = 1 } END { print (NR && !binary ? "false" : "true") }')
-            fi
-          fi
-          echo "required=$required" >> "$GITHUB_OUTPUT"
+            return approval.requiresPpu({github, context});
 
   pr-gate:
     name: >-
@@ -241,16 +196,13 @@ jobs:
     steps:
       - name: Validate the PPU scope decision
         env:
-          SCOPE_RESULT: ${{ needs.framework-scope.result }}
-          PPU_REQUIRED: ${{ needs.framework-scope.outputs.required }}
+          DECISION: ${{ needs.framework-scope.result }}/${{ needs.framework-scope.outputs.required }}
         run: |
-          case "$SCOPE_RESULT/$PPU_REQUIRED" in
+          case "$DECISION" in
             success/false)
               echo 'Only allowlisted documentation changed and no PPU run was requested.' | tee -a "$GITHUB_STEP_SUMMARY"
               ;;
-            success/true)
-              echo 'PPU tests are required. Checking approval and execution results.'
-              ;;
+            success/true) ;;
             *)
               echo '::error::Could not determine whether the PR requires PPU tests.'
               exit 1

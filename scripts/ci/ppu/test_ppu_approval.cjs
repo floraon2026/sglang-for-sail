@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
@@ -703,45 +705,88 @@ test("reject stale, missing and withdrawn approvals", async () => {
   }
 });
 
-test("scope pins the direct base or the release at the root of a stack", async () => {
+test("scope compares against the current release, including retargets and stacked PRs", async () => {
   const f = fixture("run-ci");
-  const eventPR = f.context.payload.pull_request;
-  eventPR.base.sha = other;
-  assert.deepEqual(await approved.resolvePrScope(f), {baseSha: other, requested: false});
-
-  // A docs-only child must include the parent's changes against the release.
-  eventPR.base.ref = f.pr.base.ref = "feature/parent";
-  f.pr.stack = {base: {ref: "release/v1.0.0"}};
-  assert.equal((await approved.resolvePrScope(f)).baseSha, v100Sha);
-  eventPR.stack = {base: {ref: "release/v1.0.0", sha: head}};
-  assert.equal((await approved.resolvePrScope(f)).baseSha, head);
-
-  f.pr.stack.base.ref = base;
-  await assert.rejects(approved.resolvePrScope(f), /pr_metadata_mismatch/);
-  delete eventPR.stack;
-  f.pr.stack = {};
-  await assert.rejects(approved.resolvePrScope(f), /unsupported_target_branch/);
-});
-
-test("retargeting re-evaluates the new base and rejects a stale event for the same head", async () => {
-  const f = fixture();
+  const event = f.context.payload.pull_request;
+  const bases = [];
+  const git = (cmd, ...args) => {
+    if (cmd === "merge-base") bases.push(args[0]);
+    return "";
+  };
+  event.base.sha = other;
+  await approved.requiresPpu(f, git);
   f.context.payload.action = "edited";
   f.pr.base = {ref: "release/v1.0.0", sha: v100Sha};
-  await assert.rejects(approved.resolvePrScope(f), /pr_metadata_mismatch/);
-  f.context.payload.pull_request.base = structuredClone(f.pr.base);
-  assert.equal((await approved.resolvePrScope(f)).baseSha, v100Sha);
+  await assert.rejects(approved.requiresPpu(f, git), /pr_metadata_mismatch/);
+  event.base = {...f.pr.base};
+  await approved.requiresPpu(f, git);
+
+  event.base.ref = f.pr.base.ref = "feature/parent";
+  f.pr.stack = {base: {ref: base}};
+  await approved.requiresPpu(f, git);
+  event.stack = {base: {ref: base, sha: other}};
+  await approved.requiresPpu(f, git);
+  assert.deepEqual(bases, [other, v100Sha, head, other]);
+  f.pr.stack.base.ref = "release/v1.0.0";
+  await assert.rejects(approved.requiresPpu(f, git), /pr_metadata_mismatch/);
+  delete event.stack;
+  f.pr.stack = {};
+  await assert.rejects(approved.requiresPpu(f, git), /unsupported_target_branch/);
 });
 
-test("a live PPU label requests CI but still needs current, authorized approval", async () => {
-  const f = fixture();
-  f.context.payload.pull_request.base.sha = other;
-  f.context.payload.pull_request.labels = [];
-  assert.equal((await approved.resolvePrScope(f)).requested, true);
-  assert.equal(await approved(f), true);
-  f.timeline[0].actor.login = "contributor";
-  assert.equal(await approved(f), false);
-  f.pr.labels = [{name: "run-ci-ppu-nightly"}];
-  assert.equal((await approved.resolvePrScope(f)).requested, false);
+test("only regular text documentation can skip PPU, unless explicitly requested", async t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ppu-scope-"));
+  t.after(() => fs.rmSync(cwd, {recursive: true, force: true}));
+  const git = (...args) => execFileSync("git", args, {cwd, encoding: "utf8"});
+  git("init", "-q");
+  git("config", "user.name", "Scope Test");
+  git("config", "user.email", "scope@example.com");
+  git("config", "core.filemode", "true");
+  git("commit", "-qm", "base", "--allow-empty");
+  const f = fixture("run-ci-ppu-nightly");
+  const event = f.context.payload.pull_request;
+  // The commits already exist locally. Exercise both real Git diff commands.
+  const localGit = (cmd, ...args) => cmd === "fetch" ? "" : git(cmd, ...args);
+  const required = () => approved.requiresPpu(f, localGit);
+  async function check(files, expected) {
+    event.base.sha = git("rev-parse", "HEAD").trim();
+    for (const [name, content] of Object.entries(files)) {
+      const file = path.join(cwd, name);
+      fs.mkdirSync(path.dirname(file), {recursive: true});
+      if (content === null) fs.unlinkSync(file);
+      else fs.writeFileSync(file, content);
+    }
+    git("add", "-A");
+    git("commit", "-qm", "change", "--allow-empty");
+    event.head.sha = f.pr.head.sha = git("rev-parse", "HEAD").trim();
+    assert.equal(await required(), expected, JSON.stringify(files));
+  }
+
+  await check({}, true);
+  await check({"README.MD": "a", "docs/a b\n.MdX": "b"}, false);
+  f.pr.labels = [{name: "run-ci-ppu"}];
+  assert.equal(await required(), true);
+  f.pr.labels = [];
+  await check({"README.MD": "edit"}, false);
+  await check({"README.MD": null, "guide.rst": "edit"}, false);
+  await check({"guide.rst": null, "tool.py": "edit"}, true);
+  await check({"tool.py": null, "guide.md": "edit"}, true);
+  await check({"guide.md": null}, false);
+  await check({"README.md": "doc", "script.sh": "code"}, true);
+  for (const name of [".github/workflows/lint.yml", "test/helper.py", "benchmark/run.py",
+    "docs/image.png", "docs/notes.txt", "guide.md.py", "new/unknown"]) {
+    await check({[name]: "content"}, true);
+  }
+  await check({"image.md": "binary\0data"}, true);
+  await check({"image.md": null}, true);
+  fs.symlinkSync("README.md", path.join(cwd, "link.md"));
+  await check({}, true);
+  fs.chmodSync(path.join(cwd, "README.md"), 0o755);
+  await check({}, true);
+  const failFetch = () => { throw new Error("fetch failed"); };
+  await assert.rejects(approved.requiresPpu(f, failFetch), /fetch failed/);
+  delete f.pr.labels;
+  await assert.rejects(required(), /Missing PR labels/);
 });
 
 test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked", async () => {
