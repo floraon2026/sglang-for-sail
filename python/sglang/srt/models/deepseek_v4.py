@@ -234,6 +234,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -767,6 +768,12 @@ def _fp8_wo_a_einsum(
         "bhr,hdr->bhd", (o_fp8, o_s), (weight, weight_scale), out, recipe=recipe
     )
     return out
+
+
+def _v41f_qkv_uses_cooperative_rows(rows: int) -> bool:
+    # DeepGEMM 02c5ee08 can enter the cooperative schedule for these sizes.
+    # A live M890P request hung in that schedule's candidate range.
+    return 129 <= rows <= 320 or 385 <= rows <= 511
 
 
 def _apply_gguf_grouped_wo_a(
@@ -1591,6 +1598,9 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
+        self._v41f_qkv_weights = None
+        self._v41f_o_weight = None
+        self._v41f_reported = set()
         # The DeepGEMM MXFP8-pair input is a Blackwell path; PPU MegaAttention
         # feeds wo_a with per-token fp8 and keeps wo_b on its bf16 input.
         if self.use_mega_attention and not _is_sail:
@@ -1702,6 +1712,203 @@ class MQALayer(MqaAttentionBase):
             wo_a = self.wo_a.weight.view(G, R, -1)
             self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
+        if _is_sail and self.attn_tp_size == 1:
+            self._prepare_v41f_projections()
+
+    @staticmethod
+    def _v41f_channel_weight(linear, rows, cols):
+        weight = linear.weight.data
+        scale = getattr(linear, "weight_scale", None)
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.numel() != rows
+            or linear.bias is not None
+        ):
+            return None
+        if weight.shape == (cols, rows):
+            weight = weight.t()
+        if weight.shape != (rows, cols):
+            return None
+        return (
+            weight.clone(memory_format=torch.contiguous_format),
+            scale.data.reshape(rows, 1).contiguous().clone(),
+        )
+
+    def _prepare_v41f_projections(self):
+        qkv_enabled = envs.SGLANG_OPT_V41F_QKV_LORA.get()
+        wv_o_enabled = envs.SGLANG_OPT_V41F_WV_O.get()
+        if not (qkv_enabled or wv_o_enabled) or get_device_sm() != 89:
+            return
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if (
+            get_exec().deterministic.enable_deterministic_inference
+            or is_batch_invariant_mode_enabled()
+            or get_lora().enable_lora
+        ):
+            return
+        import deep_gemm
+
+        experimental = getattr(deep_gemm, "experimental", None)
+        if (
+            wv_o_enabled
+            and callable(getattr(experimental, "v41f_wv_o_proj", None))
+            and not self.wo_b.use_decode_attn_tp
+            and self.mega_wo_a[0].shape == (8, 1024, 4096)
+        ):
+            weight = self._v41f_channel_weight(self.wo_b, 5120, 8192)
+            if weight is not None:
+                if self._v41f_o_weight is None:
+                    self._v41f_o_weight = weight
+                else:
+                    for dst, src in zip(self._v41f_o_weight, weight):
+                        dst.copy_(src)
+        if not (
+            qkv_enabled
+            and callable(getattr(experimental, "v41f_qkv_lora", None))
+            and self.indexer is None
+            and self.compressor is None
+            and (self.q_lora_rank, self.n_local_heads, self.head_dim) == (1280, 64, 512)
+            and self.q_norm.weight.dtype == self.kv_norm.weight.dtype == torch.bfloat16
+        ):
+            return
+        if self.fuse_wqa_wkv:
+            qkv = self._v41f_channel_weight(self.wqkv_a, 1792, 5120)
+        else:
+            qa = self._v41f_channel_weight(self.wq_a, 1280, 5120)
+            kv = self._v41f_channel_weight(self.wkv, 512, 5120)
+            qkv = (
+                tuple(torch.cat((q, k), dim=0) for q, k in zip(qa, kv))
+                if qa is not None and kv is not None
+                else None
+            )
+        qb = self._v41f_channel_weight(self.wq_b, 32768, 1280)
+        if qkv is None or qb is None:
+            return
+        # The operator doubles the supplied Q-A norm weight internally.
+        q_norm = (self.q_norm.weight.data * 0.5).contiguous()
+        kv_norm = self.kv_norm.weight.data.contiguous().clone()
+        weights = (*qkv, *qb, q_norm, kv_norm)
+        if self._v41f_qkv_weights is None:
+            self._v41f_qkv_weights = weights
+        else:
+            for dst, src in zip(self._v41f_qkv_weights, weights):
+                dst.copy_(src)
+
+    def _log_v41f_projection(self, op, forward_batch, fallback=None):
+        mode = forward_batch.forward_mode
+        context_parallel = is_cp_active(forward_batch)
+        key = (op, mode, context_parallel, fallback)
+        if key not in self._v41f_reported:
+            self._v41f_reported.add(key)
+            logger.info(
+                "DeepGEMM %s %s at layer %s, mode %s, CP active: %s",
+                op,
+                "executed" if fallback is None else f"fallback ({fallback})",
+                self.layer_id,
+                mode.name,
+                context_parallel,
+            )
+
+    def _try_v41f_qkv_lora(self, x, positions, forward_batch, attn_backend, use_cp):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
+        if (
+            x.dtype != torch.bfloat16
+            or x.ndim != 2
+            or x.shape[1] != 5120
+            or x.shape[0] == 0
+        ):
+            return None
+        rows = x.shape[0]
+        if use_cp:
+            metadata = forward_batch.attn_cp_metadata
+            # Every CP rank must agree before the packed-KV collective. Check
+            # logical and padded sizes, since attention can trim padded rows.
+            rank_rows = tuple(metadata.per_rank_actual_token or ()) + tuple(
+                metadata.per_rank_logical_token or ()
+            )
+            if not rank_rows:
+                return None
+            global_rows = metadata.total_seq_lens
+        else:
+            rank_rows = (rows,)
+            global_rows = rows
+        if any(_v41f_qkv_uses_cooperative_rows(n) for n in rank_rows):
+            self._log_v41f_projection(
+                "v41f_qkv_lora", forward_batch, "cooperative rows"
+            )
+            return None
+        pool = get_token_to_kv_pool()
+        if pool.kv_layout != KVLayout.V41_NEW or pool.request_window is not None:
+            return None
+        slots = attn_backend.get_swa_out_cache_loc(forward_batch)
+        if slots.numel() != global_rows or positions.numel() != rows:
+            return None
+        slots = slots.reshape(-1).to(torch.int32).contiguous()
+        pool.wait_layer_transfer(self.layer_id)
+        buffer = pool.get_swa_raw_buffer(self.layer_id)
+        page_size = pool.swa_page_size
+        slot_bytes = KVLayout.V41_NEW.bytes_per_token
+        if (
+            buffer.ndim != 2
+            or buffer.dtype != torch.uint8
+            or buffer.stride(1) != 1
+            or buffer.stride(0) % 4 != 0
+            or buffer.shape[1] < page_size * slot_bytes
+        ):
+            return None
+        cache = buffer.as_strided(
+            (buffer.shape[0], page_size, 1, slot_bytes),
+            (buffer.stride(0), slot_bytes, slot_bytes, 1),
+        )
+        if use_cp:
+            # Keep Query rank-local. Stage the fused KV records in local-token
+            # order, then gather them with the same permutation as native CP.
+            kernel_cache = buffer.new_empty((1, rows, 1, slot_bytes))
+            kernel_slots = torch.arange(rows, dtype=torch.int32, device=x.device)
+        else:
+            # Slot zero is shared by padding rows. Negative slots skip the KV
+            # store while still producing Query.
+            kernel_cache = cache
+            kernel_slots = slots.masked_fill(slots == 0, -1)
+        qkv_w, qkv_s, qb_w, qb_s, q_norm, kv_norm = self._v41f_qkv_weights
+        q = x.new_empty((rows, self.n_local_heads * self.head_dim))
+        import deep_gemm
+
+        deep_gemm.experimental.v41f_qkv_lora(
+            sglang_per_token_quant_fp8(x.contiguous(), dtype=torch.float8_e4m3fn),
+            (qkv_w, qkv_s),
+            (qb_w, qb_s),
+            q_norm,
+            kv_norm,
+            positions.reshape(-1).to(torch.int32).contiguous(),
+            self.mega_cos_sin_cache,
+            kernel_slots,
+            q,
+            kernel_cache,
+            self.eps,
+        )
+        if use_cp:
+            packed = cp_materialize_global_token_order(
+                kernel_cache.view(rows, slot_bytes),
+                forward_batch,
+                torch.cuda.current_stream(),
+            )
+            live = (
+                ((slots > 0) & (slots < buffer.shape[0] * page_size))
+                .nonzero()
+                .flatten()
+            )
+            live_slots = slots.index_select(0, live).long()
+            cache[live_slots // page_size, live_slots % page_size, 0] = (
+                packed.index_select(0, live)
+            )
+        self._log_v41f_projection("v41f_qkv_lora", forward_batch)
+        return q.view(-1, self.n_local_heads, self.head_dim)
+
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
@@ -1796,6 +2003,7 @@ class MQALayer(MqaAttentionBase):
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        # Preserve the existing MXFP8 handoff when it is selected for wo_b.
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows,
@@ -1803,6 +2011,28 @@ class MQALayer(MqaAttentionBase):
                 data.device,
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
+        # The attention kernel returns inverse-rotated, quantized context.
+        if (
+            self._v41f_o_weight is not None
+            and out is None
+            and allow_mxfp8_output
+            and 0 < rows <= 262143
+            and o_fp8.shape == (rows, 8, 4096)
+            and o_fp8.dtype == torch.float8_e4m3fn
+            and o_s.numel() == rows * 8
+            and o_s.dtype == torch.float32
+        ):
+            import deep_gemm
+
+            y = q.new_empty((rows, 5120))
+            deep_gemm.experimental.v41f_wv_o_proj(
+                (o_fp8.contiguous(), o_s.reshape(rows, 8, 1).contiguous()),
+                self.mega_wo_a,
+                self._v41f_o_weight,
+                y,
+            )
+            self._log_v41f_projection("v41f_wv_o_proj", forward_batch)
+            return y
         if isinstance(out, tuple):
             y, y_sf = out
             _fp8_wo_a_einsum(
@@ -3065,7 +3295,28 @@ class MQALayer(MqaAttentionBase):
             self._local_attn_sink(kernel_num_heads) if not _is_sail else self.attn_sink
         )
 
-        if enable_multi_stream:
+        q = None
+        if (
+            self._v41f_qkv_weights is not None
+            and x_quant is None
+            and not unified
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            use_cp = is_cp_active(forward_batch)
+            # CP's compact cache scatter has data-dependent indices.
+            if not use_cp or (
+                get_parallel().cp_kv_layout is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                q = self._try_v41f_qkv_lora(
+                    x, positions, forward_batch, attn_backend, use_cp
+                )
+
+        if q is not None:
+            kv = None
+        elif enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
             if _is_hip:
@@ -3129,6 +3380,13 @@ class MQALayer(MqaAttentionBase):
             o = self._forward_mega(
                 q, kernel_num_heads, attn_sink, forward_batch, attn_backend
             )
+            # At attention TP=1 the fused projection returns final hidden rows.
+            if (
+                self._v41f_o_weight is not None
+                and isinstance(o, torch.Tensor)
+                and o.ndim == 2
+            ):
+                return o
             return self._project_wo_b(o, defer_all_reduce)
 
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
